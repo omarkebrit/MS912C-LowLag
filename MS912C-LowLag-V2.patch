@@ -1,0 +1,555 @@
+diff --git a/usbdisplay/src/driver/pipeline.cpp b/usbdisplay/src/driver/pipeline.cpp
+index a63a1f0..78b3f26 100644
+--- a/usbdisplay/src/driver/pipeline.cpp
++++ b/usbdisplay/src/driver/pipeline.cpp
+@@ -312,39 +312,53 @@ bool Pipeline::SendRegion(ID3D11Texture2D* source, const Rect& rect,
+    * signal after a second or two of silence. Letting the comparison decide
+    * there is nothing to send would defeat it exactly when the desktop is
+    * still, which is precisely when it is needed. */
+-  Rect changed = rect;
++  Rect changed[kMaxTransfersPerFrame] = {rect};
++  size_t count = 1;
+   if (onscreen_valid_ && !force) {
+-    changed = ShrinkChangedUyvy(rect, scratch_.data(), onscreen_.data(),
+-                                onscreen_stride_);
++    if (responsive_desktop_) {
++      count = PlanChangedUyvy(rect, scratch_.data(), onscreen_.data(),
++                              onscreen_stride_, *device_, changed,
++                              kMaxTransfersPerFrame);
++    } else {
++      changed[0] = ShrinkChangedUyvy(rect, scratch_.data(), onscreen_.data(),
++                                   onscreen_stride_);
++      count = changed[0].empty() ? 0 : 1;
++    }
+   }
+ 
+-  if (changed.empty()) {
++  if (count == 0) {
+     ++regions_skipped_;
+     return true;
+   }
+ 
+-  /* Widen to the granularity the adapter wants. It can only grow within the
+-   * already aligned region, so it stays inside the converted pixels. */
+-  changed = device_->AlignRegion(changed, mode_.width, mode_.height);
+-  changed.x1 = std::max<int>(changed.x1, rect.x1);
+-  changed.y1 = std::max<int>(changed.y1, rect.y1);
+-  changed.x2 = std::min<int>(changed.x2, rect.x2);
+-  changed.y2 = std::min<int>(changed.y2, rect.y2);
+-  if (changed.empty()) {
+-    ++regions_skipped_;
+-    return true;
+-  }
++  for (size_t i = 0; i < count; ++i) {
++    /* Recheck admission for each island. Earlier islands may already have
++     * filled the pair of buffers. The caller will re-owe the original
++     * rectangle if any island cannot be queued, and its next comparison
++     * skips all islands already sent (including unchanged gaps). */
++    if (!RegionQueueReady()) {
++      return false;
++    }
+ 
+-  if (!SubmitConverted(rect, changed)) {
+-    return false;
++    Rect sub = device_->AlignRegion(changed[i], mode_.width, mode_.height);
++    sub.x1 = std::max<int>(sub.x1, rect.x1);
++    sub.y1 = std::max<int>(sub.y1, rect.y1);
++    sub.x2 = std::min<int>(sub.x2, rect.x2);
++    sub.y2 = std::min<int>(sub.y2, rect.y2);
++    if (sub.empty()) {
++      ++regions_skipped_;
++      continue;
++    }
++
++    if (!SubmitConverted(rect, sub)) {
++      return false;
++    }
++    /* Only record the exact pixels queued for both internal copies. A
++     * partially queued split must never claim that unsent islands arrived. */
++    StoreUyvySubReference(rect, sub, scratch_.data(), onscreen_.data(),
++                          onscreen_stride_);
+   }
+ 
+-  /* Both copies now hold this region, so it is safe to record it as what the
+-   * panel is showing. Recording it after only one transfer would make the
+-   * next comparison decide the second copy already had it, and the region
+-   * would be left stale in one of them forever. */
+-  StoreUyvyReference(rect, scratch_.data(), onscreen_.data(),
+-                     onscreen_stride_);
+   if (rect.x1 == 0 && rect.y1 == 0 && rect.x2 >= mode_.width &&
+       rect.y2 >= mode_.height) {
+     onscreen_valid_ = true;
+@@ -378,6 +392,15 @@ bool Pipeline::SubmitConverted(const Rect& region, const Rect& sub) {
+    * alternative of repeating last frame's region on the next transfer: the
+    * same two transfers either way, except that this way the region is
+    * complete a frame sooner. */
++  const bool expensive =
++      responsive_desktop_ && device_->TransferCost(sub) > 1;
++  if (expensive &&
++      !sender_->CanAcquire(static_cast<size_t>(transmissions_), true)) {
++    /* The browser may already have presented a newer page by the time the
++     * previous large pair drains. Retain its damage rather than queueing
++     * stale whole-page pixels behind that pair. */
++    return false;
++  }
+   std::vector<uint8_t>* transfers[kMaxTransmissions] = {nullptr, nullptr};
+   for (int i = 0; i < transmissions_; ++i) {
+     transfers[i] = sender_->Acquire(responsive_desktop_ ? 0 : kBufferWaitMs);
+@@ -420,7 +443,7 @@ bool Pipeline::SubmitConverted(const Rect& region, const Rect& sub) {
+     memcpy(transfers[i]->data(), transfers[0]->data(), length);
+   }
+   for (int i = 0; i < transmissions_; ++i) {
+-    sender_->Submit(transfers[i], length);
++    sender_->Submit(transfers[i], length, expensive);
+     ++regions_sent_;
+     bytes_sent_ += length;
+   }
+diff --git a/usbdisplay/src/driver/sender.cpp b/usbdisplay/src/driver/sender.cpp
+index f145020..cf356c1 100644
+--- a/usbdisplay/src/driver/sender.cpp
++++ b/usbdisplay/src/driver/sender.cpp
+@@ -49,13 +49,16 @@ void FrameSender::Stop() {
+   }
+ }
+ 
+-bool FrameSender::CanAcquire(size_t count) {
++bool FrameSender::CanAcquire(size_t count, bool expensive) {
+   std::lock_guard<std::mutex> lock(mutex_);
+   if (!running_ || count == 0) {
+     return false;
+   }
+   size_t free = 0;
+   for (const Slot& slot : slots_) {
++    if (expensive && slot.queued && slot.expensive) {
++      return false;
++    }
+     if (!slot.owned_by_producer && !slot.queued) {
+       ++free;
+     }
+@@ -90,13 +93,15 @@ std::vector<uint8_t>* FrameSender::Acquire(unsigned wait_ms) {
+   return &slot->data;
+ }
+ 
+-void FrameSender::Submit(std::vector<uint8_t>* buffer, size_t length) {
++void FrameSender::Submit(std::vector<uint8_t>* buffer, size_t length,
++                         bool expensive) {
+   {
+     std::lock_guard<std::mutex> lock(mutex_);
+     for (Slot& slot : slots_) {
+       if (&slot.data == buffer) {
+         slot.owned_by_producer = false;
+         slot.queued = true;
++        slot.expensive = expensive;
+         slot.length = length;
+         slot.sequence = next_sequence_++;
+         break;
+diff --git a/usbdisplay/src/driver/sender.h b/usbdisplay/src/driver/sender.h
+index 6af637b..76f04bc 100644
+--- a/usbdisplay/src/driver/sender.h
++++ b/usbdisplay/src/driver/sender.h
+@@ -55,12 +55,16 @@ class FrameSender {
+   std::vector<uint8_t>* Acquire(unsigned wait_ms);
+ 
+   /* Nonblocking admission control for a complete region. Only the one
+-   * pipeline producer can consume these slots; the worker frees them. */
+-  bool CanAcquire(size_t count);
++   * pipeline producer can consume these slots; the worker frees them.
++   * For a large (multi-period) update, refuse admission if another large
++   * update is already outstanding, leaving the newest image owed instead
++   * of queuing two stale pages. Small updates keep the normal admission. */
++  bool CanAcquire(size_t count, bool expensive = false);
+ 
+   /* Queues a buffer returned by Acquire. Transfers leave in the order they
+    * were submitted. */
+-  void Submit(std::vector<uint8_t>* buffer, size_t length);
++  void Submit(std::vector<uint8_t>* buffer, size_t length,
++              bool expensive = false);
+ 
+   /* Hands a buffer back without sending it. */
+   void Release(std::vector<uint8_t>* buffer);
+@@ -88,6 +92,7 @@ class FrameSender {
+     size_t length = 0;
+     bool owned_by_producer = false;  /* handed out by Acquire */
+     bool queued = false;
++    bool expensive = false;  /* multi-period region, including in flight */
+     uint64_t sequence = 0;
+   };
+ 
+diff --git a/usbdisplay/src/render/damage.cpp b/usbdisplay/src/render/damage.cpp
+index a774f2e..8a9c76a 100644
+--- a/usbdisplay/src/render/damage.cpp
++++ b/usbdisplay/src/render/damage.cpp
+@@ -203,17 +203,25 @@ bool BytesDiffer(const uint8_t* a, const uint8_t* b, size_t bytes) {
+ 
+ }  // namespace
+ 
+-Rect ShrinkChangedUyvy(const Rect& rect, const uint8_t* converted,
+-                       const uint8_t* reference, size_t reference_stride) {
++namespace {
++
++Rect ShrinkChangedUyvyStrided(const Rect& rect, const Rect& region,
++                              const uint8_t* converted,
++                              const uint8_t* reference,
++                              size_t reference_stride) {
+   if (rect.empty()) {
+     return rect;
+   }
+ 
+   const size_t row_bytes = static_cast<size_t>(rect.width()) * 2;
+   const size_t x_offset = static_cast<size_t>(rect.x1) * 2;
++  const size_t converted_stride = static_cast<size_t>(region.width()) * 2;
++  const size_t converted_offset =
++      static_cast<size_t>(rect.x1 - region.x1) * 2;
+ 
+   const auto row_of = [&](int y) {
+-    return converted + static_cast<size_t>(y - rect.y1) * row_bytes;
++    return converted + static_cast<size_t>(y - region.y1) * converted_stride +
++           converted_offset;
+   };
+   const auto reference_row = [&](int y) {
+     return reference + static_cast<size_t>(y) * reference_stride + x_offset;
+@@ -276,18 +284,99 @@ Rect ShrinkChangedUyvy(const Rect& rect, const uint8_t* converted,
+   return out;
+ }
+ 
+-void StoreUyvyReference(const Rect& rect, const uint8_t* converted,
+-                        uint8_t* reference, size_t reference_stride) {
+-  if (rect.empty()) {
++}  // namespace
++
++Rect ShrinkChangedUyvy(const Rect& rect, const uint8_t* converted,
++                       const uint8_t* reference, size_t reference_stride) {
++  return ShrinkChangedUyvyStrided(rect, rect, converted, reference,
++                                 reference_stride);
++}
++
++size_t PlanChangedUyvy(const Rect& region, const uint8_t* converted,
++                       const uint8_t* reference, size_t reference_stride,
++                       const TransferCostModel& cost, Rect* out,
++                       size_t capacity) {
++  if (!capacity || region.empty()) {
++    return 0;
++  }
++
++  const auto align = [&](const Rect& r) {
++    return AlignDamageRect(r, region.x2, region.y2);
++  };
++  const Rect baseline = align(ShrinkChangedUyvy(
++      region, converted, reference, reference_stride));
++
++  if (baseline.empty()) {
++    return 0;
++  }
++  out[0] = baseline;
++  const int baseline_cost = cost.TransferCost(baseline);
++  if (baseline_cost <= 1 || capacity < 2) {
++    return 1;
++  }
++
++  /* Browser navigation often invalidates one enormous rectangle even when
++   * the changes are in separated text, images and navigation controls.
++   * Scan a bounded grid within the bounding box rather than transmitting
++   * every unchanged gap between those changes. Boundaries already obey
++   * the chip's alignment, so refining across a cell edge cannot lose
++   * pixels or create overlapping regions on the wire. */
++  constexpr int kGridSide = 4;
++  RectSet islands;
++  for (int row = 0; row < kGridSide; ++row) {
++    const int y1 = baseline.y1 + ((baseline.height() * row / kGridSide) & ~1);
++    const int y2 =
++        baseline.y1 + ((baseline.height() * (row + 1) / kGridSide) & ~1);
++    for (int col = 0; col < kGridSide; ++col) {
++      const int x1 = baseline.x1 + ((baseline.width() * col / kGridSide) & ~3);
++      const int x2 =
++          baseline.x1 + ((baseline.width() * (col + 1) / kGridSide) & ~3);
++      const Rect cell = {x1, y1, x2, y2};
++      if (cell.empty()) {
++        continue;
++      }
++      islands.Add(align(ShrinkChangedUyvyStrided(
++                      cell, region, converted, reference, reference_stride)),
++                  cost);
++    }
++  }
++
++  Rect candidate[kMaxTransfersPerFrame];
++  if (capacity > kMaxTransfersPerFrame) {
++    capacity = kMaxTransfersPerFrame;
++  }
++  const size_t count = PlanTransfers(islands, candidate, capacity, cost);
++  /* A dense page change is physically limited by USB bandwidth. Do not
++   * split it into more transfers unless there is an actual wire saving.
++   * Also keep the old path if an unusual input produces an empty plan. */
++  if (count && cost.TransferCost(candidate, count) < baseline_cost) {
++    memcpy(out, candidate, count * sizeof(Rect));
++    return count;
++  }
++  return 1;
++}
++
++void StoreUyvySubReference(const Rect& region, const Rect& sub,
++                           const uint8_t* converted, uint8_t* reference,
++                           size_t reference_stride) {
++  if (sub.empty()) {
+     return;
+   }
+-  const size_t row_bytes = static_cast<size_t>(rect.width()) * 2;
+-  for (int y = rect.y1; y < rect.y2; ++y) {
++  const size_t source_stride = static_cast<size_t>(region.width()) * 2;
++  const size_t source_offset = static_cast<size_t>(sub.x1 - region.x1) * 2;
++  const size_t row_bytes = static_cast<size_t>(sub.width()) * 2;
++  for (int y = sub.y1; y < sub.y2; ++y) {
+     memcpy(reference + static_cast<size_t>(y) * reference_stride +
+-               static_cast<size_t>(rect.x1) * 2,
+-           converted + static_cast<size_t>(y - rect.y1) * row_bytes,
++               static_cast<size_t>(sub.x1) * 2,
++           converted + static_cast<size_t>(y - region.y1) * source_stride +
++               source_offset,
+            row_bytes);
+   }
+ }
+ 
++void StoreUyvyReference(const Rect& rect, const uint8_t* converted,
++                        uint8_t* reference, size_t reference_stride) {
++  StoreUyvySubReference(rect, rect, converted, reference, reference_stride);
++}
++
+ }  // namespace usbdisplay
+diff --git a/usbdisplay/src/render/damage.h b/usbdisplay/src/render/damage.h
+index 29859d7..9bbd220 100644
+--- a/usbdisplay/src/render/damage.h
++++ b/usbdisplay/src/render/damage.h
+@@ -159,6 +159,21 @@ size_t PlanTransfers(const RectSet& in, Rect* out, size_t capacity,
+ Rect ShrinkChangedUyvy(const Rect& rect, const uint8_t* converted,
+                        const uint8_t* reference, size_t reference_stride);
+ 
++/* Refine a large dirty claim into separated actual changed regions. The
++ * input region is chip-aligned; output is chip-aligned, covers every changed
++ * pixel, and never costs more than the aligned bounding region. On a
++ * one-period link or densely changed image, retain one transfer. */
++size_t PlanChangedUyvy(const Rect& region, const uint8_t* converted,
++                       const uint8_t* reference, size_t reference_stride,
++                       const TransferCostModel& cost, Rect* out,
++                       size_t capacity);
++
++/* Update only the subset successfully queued in both picture copies.
++ * The converted pixels have the stride and origin of the larger region. */
++void StoreUyvySubReference(const Rect& region, const Rect& sub,
++                           const uint8_t* converted, uint8_t* reference,
++                           size_t reference_stride);
++
+ /* Copies `rect` of `converted` into the whole-screen `reference` buffer, so
+  * the next comparison has something current to work against. */
+ void StoreUyvyReference(const Rect& rect, const uint8_t* converted,
+diff --git a/usbdisplay/tests/test_damage.cpp b/usbdisplay/tests/test_damage.cpp
+index 60d8dd5..019217f 100644
+--- a/usbdisplay/tests/test_damage.cpp
++++ b/usbdisplay/tests/test_damage.cpp
+@@ -428,3 +428,135 @@ TEST(costmodel, clearing_forgets_what_was_owed) {
+                    "and nothing may be planned afterwards, or the frame it "
+                    "already sent is sent again");
+ }
++
++namespace {
++
++void PaintRegion(std::vector<uint8_t>& pixels, int stride, const Rect& r,
++                 uint8_t value) {
++  for (int y = r.y1; y < r.y2; ++y) {
++    for (int x = r.x1 * 2; x < r.x2 * 2; ++x) {
++      pixels[static_cast<size_t>(y) * stride + x] = value;
++    }
++  }
++}
++
++}  // namespace
++
++TEST(page_refresh, distant_page_changes_do_not_require_whole_screen) {
++  const int width = 1920, height = 1080, stride = width * 2;
++  std::vector<uint8_t> reference(stride * height, 0);
++  std::vector<uint8_t> updated = reference;
++  const Rect region = Make(0, 0, width, height);
++  PaintRegion(updated, stride, Make(32, 24, 160, 60), 0xA5);
++  PaintRegion(updated, stride, Make(1700, 968, 160, 60), 0xB0);
++  const auto& cost = DefaultCostModel();
++  Rect planned[kMaxTransfersPerFrame];
++  const size_t count = PlanChangedUyvy(region, updated.data(), reference.data(),
++                                      stride, cost, planned, kMaxTransfersPerFrame);
++  CHECK_EQ(count, static_cast<size_t>(2));
++  CHECK_EQ(cost.TransferCost(planned, count), 2);
++  CHECK(cost.TransferCost(ShrinkChangedUyvy(region, updated.data(),
++                                           reference.data(), stride)) > 2);
++  for (size_t i = 0; i < count; ++i) {
++    StoreUyvySubReference(region, planned[i], updated.data(), reference.data(),
++                          stride);
++  }
++  CHECK(reference == updated);
++}
++
++TEST(page_refresh, dense_page_keeps_original_bounding_transfer) {
++  const int width = 1920, height = 1080, stride = width * 2;
++  const Rect region = Make(0, 0, width, height);
++  std::vector<uint8_t> reference(stride * height, 0);
++  std::vector<uint8_t> updated(stride * height, 0xCC);
++  Rect planned[kMaxTransfersPerFrame];
++  const auto& cost = DefaultCostModel();
++  const size_t count = PlanChangedUyvy(region, updated.data(), reference.data(),
++                                      stride, cost, planned, kMaxTransfersPerFrame);
++  CHECK_EQ(count, static_cast<size_t>(1));
++  CHECK(planned[0] == region);
++}
++
++TEST(page_refresh, partial_submission_replans_only_unsubmitted_pixels) {
++  const int width = 1920, height = 1080, stride = width * 2;
++  const Rect region = Make(0, 0, width, height);
++  std::vector<uint8_t> reference(stride * height, 0);
++  std::vector<uint8_t> updated = reference;
++  PaintRegion(updated, stride, Make(12, 14, 32, 32), 0xAC);
++  PaintRegion(updated, stride, Make(1824, 1024, 32, 32), 0xFC);
++  Rect planned[kMaxTransfersPerFrame];
++  const auto& cost = DefaultCostModel();
++  size_t count = PlanChangedUyvy(region, updated.data(), reference.data(),
++                                stride, cost, planned, kMaxTransfersPerFrame);
++  CHECK_EQ(count, static_cast<size_t>(2));
++  if (count != 2) {
++    return;
++  }
++  const Rect sent = planned[0];
++  StoreUyvySubReference(region, sent, updated.data(), reference.data(), stride);
++  CHECK(reference != updated);
++  count = PlanChangedUyvy(region, updated.data(), reference.data(), stride,
++                          cost, planned, kMaxTransfersPerFrame);
++  CHECK_EQ(count, static_cast<size_t>(1));
++  CHECK(!RectsIntersect(sent, planned[0]));
++  StoreUyvySubReference(region, planned[0], updated.data(), reference.data(),
++                        stride);
++  CHECK(reference == updated);
++}
++
++TEST(page_refresh, subregion_origin_and_stride_are_preserved) {
++  const int width = 1920, height = 1080, stride = width * 2;
++  const Rect region = Make(320, 180, 1420, 780);
++  std::vector<uint8_t> reference(stride * height, 0x12);
++  std::vector<uint8_t> packed(region.width() * 2 * region.height(), 0x12);
++  PaintRegion(packed, region.width() * 2, Make(0, 0, 40, 20), 0xAE);
++  PaintRegion(packed, region.width() * 2, Make(1380, 760, 40, 20), 0xBC);
++  Rect planned[kMaxTransfersPerFrame];
++  size_t count = PlanChangedUyvy(region, packed.data(), reference.data(), stride,
++                                 DefaultCostModel(), planned, kMaxTransfersPerFrame);
++  CHECK_EQ(count, static_cast<size_t>(2));
++  for (size_t i = 0; i < count; ++i) {
++    StoreUyvySubReference(region, planned[i], packed.data(), reference.data(),
++                          stride);
++  }
++  CHECK_EQ(reference[180 * stride + 320 * 2], static_cast<uint8_t>(0xAE));
++  CHECK_EQ(reference[959 * stride + 1739 * 2], static_cast<uint8_t>(0xBC));
++  CHECK_EQ(reference[180 * stride + 319 * 2], static_cast<uint8_t>(0x12));
++  CHECK(ShrinkChangedUyvy(region, packed.data(), reference.data(), stride).empty());
++}
++
++TEST(page_refresh, sparse_random_patterns_preserve_all_pixels_and_cost) {
++  const int width = 1280, height = 720, stride = width * 2;
++  const Rect region = Make(0, 0, width, height);
++  const auto& cost = DefaultCostModel();
++  uint32_t state = 42;
++  auto next = [&]() {
++    state = state * 1664525u + 1013904223u;
++    return state;
++  };
++  for (int iteration = 0; iteration < 40; ++iteration) {
++    std::vector<uint8_t> reference(stride * height, 0);
++    std::vector<uint8_t> updated = reference;
++    for (int i = 0; i < 12; ++i) {
++      const int x = static_cast<int>(next() % (width - 96));
++      const int y = static_cast<int>(next() % (height - 64));
++      PaintRegion(updated, stride, Make(x, y, 1 + next() % 96, 1 + next() % 64),
++                  static_cast<uint8_t>(next() | 1u));
++    }
++    const Rect baseline = AlignDamageRect(
++        ShrinkChangedUyvy(region, updated.data(), reference.data(), stride),
++        width, height);
++    Rect planned[kMaxTransfersPerFrame];
++    const size_t count = PlanChangedUyvy(region, updated.data(), reference.data(),
++                                         stride, cost, planned, kMaxTransfersPerFrame);
++    CHECK(count <= kMaxTransfersPerFrame);
++    CHECK(cost.TransferCost(planned, count) <= cost.TransferCost(baseline));
++    for (size_t i = 0; i < count; ++i) {
++      CHECK_EQ(planned[i].x1 % 4, 0);
++      CHECK_EQ(planned[i].y1 % 2, 0);
++      StoreUyvySubReference(region, planned[i], updated.data(), reference.data(),
++                            stride);
++    }
++    CHECK(reference == updated);
++  }
++}
+diff --git a/usbdisplay/tests/test_sender.cpp b/usbdisplay/tests/test_sender.cpp
+index 757639c..8f06b6d 100644
+--- a/usbdisplay/tests/test_sender.cpp
++++ b/usbdisplay/tests/test_sender.cpp
+@@ -1,5 +1,8 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
++#include <chrono>
++#include <condition_variable>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ 
+@@ -73,3 +76,58 @@ TEST(tracker, sender_zero_wait_does_not_allocate_when_full_or_stopped) {
+   sender.Stop();
+   CHECK(sender.Acquire(0) == nullptr);
+ }
++
++namespace {
++class BlockingLink final : public Link {
++ public:
++  std::string Describe() const override { return "blocked transfer test"; }
++  bool HasPanel() const override { return true; }
++  bool StillPresent() const override { return true; }
++  bool ControlWrite(const uint8_t*) override { return true; }
++  bool ControlRead(uint8_t*) override { return false; }
++  bool BulkWrite(const uint8_t*, size_t) override {
++    std::unique_lock<std::mutex> lock(mutex_);
++    started_ = true;
++    cv_.notify_all();
++    cv_.wait(lock, [this] { return released_; });
++    return true;
++  }
++  bool AwaitTransfer() {
++    std::unique_lock<std::mutex> lock(mutex_);
++    return cv_.wait_for(lock, std::chrono::seconds(2),
++                        [this] { return started_; });
++  }
++  void Cancel() override {
++    std::lock_guard<std::mutex> lock(mutex_);
++    released_ = true;
++    cv_.notify_all();
++  }
++
++ private:
++  std::mutex mutex_;
++  std::condition_variable cv_;
++  bool started_ = false;
++  bool released_ = false;
++};
++}  // namespace
++
++TEST(page_refresh, only_one_large_region_can_be_queued_at_a_time) {
++  auto link = std::make_unique<BlockingLink>();
++  BlockingLink* raw = link.get();
++  MacroSiliconDevice chip(std::move(link));
++  FrameSender sender(&chip);
++  sender.Start();
++  CHECK(sender.CanAcquire(2, true));
++  auto* a = sender.Acquire(0);
++  auto* b = sender.Acquire(0);
++  CHECK(a != nullptr && b != nullptr);
++  if (a && b) {
++    sender.Submit(a, 16, true);
++    sender.Submit(b, 16, true);
++    CHECK(raw->AwaitTransfer());
++    CHECK(sender.CanAcquire(2));  // pointer-sized updates still fit
++    CHECK(!sender.CanAcquire(2, true));  // no second stale large pair
++  }
++  raw->Cancel();
++  sender.Stop();
++}

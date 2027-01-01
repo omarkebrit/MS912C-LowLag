@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+#include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -72,4 +75,59 @@ TEST(tracker, sender_zero_wait_does_not_allocate_when_full_or_stopped) {
   }
   sender.Stop();
   CHECK(sender.Acquire(0) == nullptr);
+}
+
+namespace {
+class BlockingLink final : public Link {
+ public:
+  std::string Describe() const override { return "blocked transfer test"; }
+  bool HasPanel() const override { return true; }
+  bool StillPresent() const override { return true; }
+  bool ControlWrite(const uint8_t*) override { return true; }
+  bool ControlRead(uint8_t*) override { return false; }
+  bool BulkWrite(const uint8_t*, size_t) override {
+    std::unique_lock<std::mutex> lock(mutex_);
+    started_ = true;
+    cv_.notify_all();
+    cv_.wait(lock, [this] { return released_; });
+    return true;
+  }
+  bool AwaitTransfer() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds(2),
+                        [this] { return started_; });
+  }
+  void Cancel() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    released_ = true;
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool started_ = false;
+  bool released_ = false;
+};
+}  // namespace
+
+TEST(page_refresh, only_one_large_region_can_be_queued_at_a_time) {
+  auto link = std::make_unique<BlockingLink>();
+  BlockingLink* raw = link.get();
+  MacroSiliconDevice chip(std::move(link));
+  FrameSender sender(&chip);
+  sender.Start();
+  CHECK(sender.CanAcquire(2, true));
+  auto* a = sender.Acquire(0);
+  auto* b = sender.Acquire(0);
+  CHECK(a != nullptr && b != nullptr);
+  if (a && b) {
+    sender.Submit(a, 16, true);
+    sender.Submit(b, 16, true);
+    CHECK(raw->AwaitTransfer());
+    CHECK(sender.CanAcquire(2));  // pointer-sized updates still fit
+    CHECK(!sender.CanAcquire(2, true));  // no second stale large pair
+  }
+  raw->Cancel();
+  sender.Stop();
 }

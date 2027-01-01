@@ -428,3 +428,135 @@ TEST(costmodel, clearing_forgets_what_was_owed) {
                    "and nothing may be planned afterwards, or the frame it "
                    "already sent is sent again");
 }
+
+namespace {
+
+void PaintRegion(std::vector<uint8_t>& pixels, int stride, const Rect& r,
+                 uint8_t value) {
+  for (int y = r.y1; y < r.y2; ++y) {
+    for (int x = r.x1 * 2; x < r.x2 * 2; ++x) {
+      pixels[static_cast<size_t>(y) * stride + x] = value;
+    }
+  }
+}
+
+}  // namespace
+
+TEST(page_refresh, distant_page_changes_do_not_require_whole_screen) {
+  const int width = 1920, height = 1080, stride = width * 2;
+  std::vector<uint8_t> reference(stride * height, 0);
+  std::vector<uint8_t> updated = reference;
+  const Rect region = Make(0, 0, width, height);
+  PaintRegion(updated, stride, Make(32, 24, 160, 60), 0xA5);
+  PaintRegion(updated, stride, Make(1700, 968, 160, 60), 0xB0);
+  const auto& cost = DefaultCostModel();
+  Rect planned[kMaxTransfersPerFrame];
+  const size_t count = PlanChangedUyvy(region, updated.data(), reference.data(),
+                                      stride, cost, planned, kMaxTransfersPerFrame);
+  CHECK_EQ(count, static_cast<size_t>(2));
+  CHECK_EQ(cost.TransferCost(planned, count), 2);
+  CHECK(cost.TransferCost(ShrinkChangedUyvy(region, updated.data(),
+                                           reference.data(), stride)) > 2);
+  for (size_t i = 0; i < count; ++i) {
+    StoreUyvySubReference(region, planned[i], updated.data(), reference.data(),
+                          stride);
+  }
+  CHECK(reference == updated);
+}
+
+TEST(page_refresh, dense_page_keeps_original_bounding_transfer) {
+  const int width = 1920, height = 1080, stride = width * 2;
+  const Rect region = Make(0, 0, width, height);
+  std::vector<uint8_t> reference(stride * height, 0);
+  std::vector<uint8_t> updated(stride * height, 0xCC);
+  Rect planned[kMaxTransfersPerFrame];
+  const auto& cost = DefaultCostModel();
+  const size_t count = PlanChangedUyvy(region, updated.data(), reference.data(),
+                                      stride, cost, planned, kMaxTransfersPerFrame);
+  CHECK_EQ(count, static_cast<size_t>(1));
+  CHECK(planned[0] == region);
+}
+
+TEST(page_refresh, partial_submission_replans_only_unsubmitted_pixels) {
+  const int width = 1920, height = 1080, stride = width * 2;
+  const Rect region = Make(0, 0, width, height);
+  std::vector<uint8_t> reference(stride * height, 0);
+  std::vector<uint8_t> updated = reference;
+  PaintRegion(updated, stride, Make(12, 14, 32, 32), 0xAC);
+  PaintRegion(updated, stride, Make(1824, 1024, 32, 32), 0xFC);
+  Rect planned[kMaxTransfersPerFrame];
+  const auto& cost = DefaultCostModel();
+  size_t count = PlanChangedUyvy(region, updated.data(), reference.data(),
+                                stride, cost, planned, kMaxTransfersPerFrame);
+  CHECK_EQ(count, static_cast<size_t>(2));
+  if (count != 2) {
+    return;
+  }
+  const Rect sent = planned[0];
+  StoreUyvySubReference(region, sent, updated.data(), reference.data(), stride);
+  CHECK(reference != updated);
+  count = PlanChangedUyvy(region, updated.data(), reference.data(), stride,
+                          cost, planned, kMaxTransfersPerFrame);
+  CHECK_EQ(count, static_cast<size_t>(1));
+  CHECK(!RectsIntersect(sent, planned[0]));
+  StoreUyvySubReference(region, planned[0], updated.data(), reference.data(),
+                        stride);
+  CHECK(reference == updated);
+}
+
+TEST(page_refresh, subregion_origin_and_stride_are_preserved) {
+  const int width = 1920, height = 1080, stride = width * 2;
+  const Rect region = Make(320, 180, 1420, 780);
+  std::vector<uint8_t> reference(stride * height, 0x12);
+  std::vector<uint8_t> packed(region.width() * 2 * region.height(), 0x12);
+  PaintRegion(packed, region.width() * 2, Make(0, 0, 40, 20), 0xAE);
+  PaintRegion(packed, region.width() * 2, Make(1380, 760, 40, 20), 0xBC);
+  Rect planned[kMaxTransfersPerFrame];
+  size_t count = PlanChangedUyvy(region, packed.data(), reference.data(), stride,
+                                 DefaultCostModel(), planned, kMaxTransfersPerFrame);
+  CHECK_EQ(count, static_cast<size_t>(2));
+  for (size_t i = 0; i < count; ++i) {
+    StoreUyvySubReference(region, planned[i], packed.data(), reference.data(),
+                          stride);
+  }
+  CHECK_EQ(reference[180 * stride + 320 * 2], static_cast<uint8_t>(0xAE));
+  CHECK_EQ(reference[959 * stride + 1739 * 2], static_cast<uint8_t>(0xBC));
+  CHECK_EQ(reference[180 * stride + 319 * 2], static_cast<uint8_t>(0x12));
+  CHECK(ShrinkChangedUyvy(region, packed.data(), reference.data(), stride).empty());
+}
+
+TEST(page_refresh, sparse_random_patterns_preserve_all_pixels_and_cost) {
+  const int width = 1280, height = 720, stride = width * 2;
+  const Rect region = Make(0, 0, width, height);
+  const auto& cost = DefaultCostModel();
+  uint32_t state = 42;
+  auto next = [&]() {
+    state = state * 1664525u + 1013904223u;
+    return state;
+  };
+  for (int iteration = 0; iteration < 40; ++iteration) {
+    std::vector<uint8_t> reference(stride * height, 0);
+    std::vector<uint8_t> updated = reference;
+    for (int i = 0; i < 12; ++i) {
+      const int x = static_cast<int>(next() % (width - 96));
+      const int y = static_cast<int>(next() % (height - 64));
+      PaintRegion(updated, stride, Make(x, y, 1 + next() % 96, 1 + next() % 64),
+                  static_cast<uint8_t>(next() | 1u));
+    }
+    const Rect baseline = AlignDamageRect(
+        ShrinkChangedUyvy(region, updated.data(), reference.data(), stride),
+        width, height);
+    Rect planned[kMaxTransfersPerFrame];
+    const size_t count = PlanChangedUyvy(region, updated.data(), reference.data(),
+                                         stride, cost, planned, kMaxTransfersPerFrame);
+    CHECK(count <= kMaxTransfersPerFrame);
+    CHECK(cost.TransferCost(planned, count) <= cost.TransferCost(baseline));
+    for (size_t i = 0; i < count; ++i) {
+      CHECK_EQ(planned[i].x1 % 4, 0);
+      CHECK_EQ(planned[i].y1 % 2, 0);
+      StoreUyvySubReference(region, planned[i], updated.data(), reference.data(),
+                            stride);
+    }
+    CHECK(reference == updated);
+  }
+}

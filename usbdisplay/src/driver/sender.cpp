@@ -49,13 +49,16 @@ void FrameSender::Stop() {
   }
 }
 
-bool FrameSender::CanAcquire(size_t count) {
+bool FrameSender::CanAcquire(size_t count, bool expensive) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!running_ || count == 0) {
     return false;
   }
   size_t free = 0;
   for (const Slot& slot : slots_) {
+    if (expensive && slot.queued && slot.expensive) {
+      return false;
+    }
     if (!slot.owned_by_producer && !slot.queued) {
       ++free;
     }
@@ -90,13 +93,15 @@ std::vector<uint8_t>* FrameSender::Acquire(unsigned wait_ms) {
   return &slot->data;
 }
 
-void FrameSender::Submit(std::vector<uint8_t>* buffer, size_t length) {
+void FrameSender::Submit(std::vector<uint8_t>* buffer, size_t length,
+                         bool expensive) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     for (Slot& slot : slots_) {
       if (&slot.data == buffer) {
         slot.owned_by_producer = false;
         slot.queued = true;
+        slot.expensive = expensive;
         slot.length = length;
         slot.sequence = next_sequence_++;
         break;

@@ -55,12 +55,16 @@ class FrameSender {
   std::vector<uint8_t>* Acquire(unsigned wait_ms);
 
   /* Nonblocking admission control for a complete region. Only the one
-   * pipeline producer can consume these slots; the worker frees them. */
-  bool CanAcquire(size_t count);
+   * pipeline producer can consume these slots; the worker frees them.
+   * For a large (multi-period) update, refuse admission if another large
+   * update is already outstanding, leaving the newest image owed instead
+   * of queuing two stale pages. Small updates keep the normal admission. */
+  bool CanAcquire(size_t count, bool expensive = false);
 
   /* Queues a buffer returned by Acquire. Transfers leave in the order they
    * were submitted. */
-  void Submit(std::vector<uint8_t>* buffer, size_t length);
+  void Submit(std::vector<uint8_t>* buffer, size_t length,
+              bool expensive = false);
 
   /* Hands a buffer back without sending it. */
   void Release(std::vector<uint8_t>* buffer);
@@ -88,6 +92,7 @@ class FrameSender {
     size_t length = 0;
     bool owned_by_producer = false;  /* handed out by Acquire */
     bool queued = false;
+    bool expensive = false;  /* multi-period region, including in flight */
     uint64_t sequence = 0;
   };
 

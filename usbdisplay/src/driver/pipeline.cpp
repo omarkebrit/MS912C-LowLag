@@ -312,39 +312,53 @@ bool Pipeline::SendRegion(ID3D11Texture2D* source, const Rect& rect,
    * signal after a second or two of silence. Letting the comparison decide
    * there is nothing to send would defeat it exactly when the desktop is
    * still, which is precisely when it is needed. */
-  Rect changed = rect;
+  Rect changed[kMaxTransfersPerFrame] = {rect};
+  size_t count = 1;
   if (onscreen_valid_ && !force) {
-    changed = ShrinkChangedUyvy(rect, scratch_.data(), onscreen_.data(),
-                                onscreen_stride_);
+    if (responsive_desktop_) {
+      count = PlanChangedUyvy(rect, scratch_.data(), onscreen_.data(),
+                              onscreen_stride_, *device_, changed,
+                              kMaxTransfersPerFrame);
+    } else {
+      changed[0] = ShrinkChangedUyvy(rect, scratch_.data(), onscreen_.data(),
+                                   onscreen_stride_);
+      count = changed[0].empty() ? 0 : 1;
+    }
   }
 
-  if (changed.empty()) {
+  if (count == 0) {
     ++regions_skipped_;
     return true;
   }
 
-  /* Widen to the granularity the adapter wants. It can only grow within the
-   * already aligned region, so it stays inside the converted pixels. */
-  changed = device_->AlignRegion(changed, mode_.width, mode_.height);
-  changed.x1 = std::max<int>(changed.x1, rect.x1);
-  changed.y1 = std::max<int>(changed.y1, rect.y1);
-  changed.x2 = std::min<int>(changed.x2, rect.x2);
-  changed.y2 = std::min<int>(changed.y2, rect.y2);
-  if (changed.empty()) {
-    ++regions_skipped_;
-    return true;
+  for (size_t i = 0; i < count; ++i) {
+    /* Recheck admission for each island. Earlier islands may already have
+     * filled the pair of buffers. The caller will re-owe the original
+     * rectangle if any island cannot be queued, and its next comparison
+     * skips all islands already sent (including unchanged gaps). */
+    if (!RegionQueueReady()) {
+      return false;
+    }
+
+    Rect sub = device_->AlignRegion(changed[i], mode_.width, mode_.height);
+    sub.x1 = std::max<int>(sub.x1, rect.x1);
+    sub.y1 = std::max<int>(sub.y1, rect.y1);
+    sub.x2 = std::min<int>(sub.x2, rect.x2);
+    sub.y2 = std::min<int>(sub.y2, rect.y2);
+    if (sub.empty()) {
+      ++regions_skipped_;
+      continue;
+    }
+
+    if (!SubmitConverted(rect, sub)) {
+      return false;
+    }
+    /* Only record the exact pixels queued for both internal copies. A
+     * partially queued split must never claim that unsent islands arrived. */
+    StoreUyvySubReference(rect, sub, scratch_.data(), onscreen_.data(),
+                          onscreen_stride_);
   }
 
-  if (!SubmitConverted(rect, changed)) {
-    return false;
-  }
-
-  /* Both copies now hold this region, so it is safe to record it as what the
-   * panel is showing. Recording it after only one transfer would make the
-   * next comparison decide the second copy already had it, and the region
-   * would be left stale in one of them forever. */
-  StoreUyvyReference(rect, scratch_.data(), onscreen_.data(),
-                     onscreen_stride_);
   if (rect.x1 == 0 && rect.y1 == 0 && rect.x2 >= mode_.width &&
       rect.y2 >= mode_.height) {
     onscreen_valid_ = true;
@@ -378,6 +392,15 @@ bool Pipeline::SubmitConverted(const Rect& region, const Rect& sub) {
    * alternative of repeating last frame's region on the next transfer: the
    * same two transfers either way, except that this way the region is
    * complete a frame sooner. */
+  const bool expensive =
+      responsive_desktop_ && device_->TransferCost(sub) > 1;
+  if (expensive &&
+      !sender_->CanAcquire(static_cast<size_t>(transmissions_), true)) {
+    /* The browser may already have presented a newer page by the time the
+     * previous large pair drains. Retain its damage rather than queueing
+     * stale whole-page pixels behind that pair. */
+    return false;
+  }
   std::vector<uint8_t>* transfers[kMaxTransmissions] = {nullptr, nullptr};
   for (int i = 0; i < transmissions_; ++i) {
     transfers[i] = sender_->Acquire(responsive_desktop_ ? 0 : kBufferWaitMs);
@@ -420,7 +443,7 @@ bool Pipeline::SubmitConverted(const Rect& region, const Rect& sub) {
     memcpy(transfers[i]->data(), transfers[0]->data(), length);
   }
   for (int i = 0; i < transmissions_; ++i) {
-    sender_->Submit(transfers[i], length);
+    sender_->Submit(transfers[i], length, expensive);
     ++regions_sent_;
     bytes_sent_ += length;
   }

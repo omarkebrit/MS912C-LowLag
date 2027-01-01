@@ -203,17 +203,25 @@ bool BytesDiffer(const uint8_t* a, const uint8_t* b, size_t bytes) {
 
 }  // namespace
 
-Rect ShrinkChangedUyvy(const Rect& rect, const uint8_t* converted,
-                       const uint8_t* reference, size_t reference_stride) {
+namespace {
+
+Rect ShrinkChangedUyvyStrided(const Rect& rect, const Rect& region,
+                              const uint8_t* converted,
+                              const uint8_t* reference,
+                              size_t reference_stride) {
   if (rect.empty()) {
     return rect;
   }
 
   const size_t row_bytes = static_cast<size_t>(rect.width()) * 2;
   const size_t x_offset = static_cast<size_t>(rect.x1) * 2;
+  const size_t converted_stride = static_cast<size_t>(region.width()) * 2;
+  const size_t converted_offset =
+      static_cast<size_t>(rect.x1 - region.x1) * 2;
 
   const auto row_of = [&](int y) {
-    return converted + static_cast<size_t>(y - rect.y1) * row_bytes;
+    return converted + static_cast<size_t>(y - region.y1) * converted_stride +
+           converted_offset;
   };
   const auto reference_row = [&](int y) {
     return reference + static_cast<size_t>(y) * reference_stride + x_offset;
@@ -276,18 +284,99 @@ Rect ShrinkChangedUyvy(const Rect& rect, const uint8_t* converted,
   return out;
 }
 
-void StoreUyvyReference(const Rect& rect, const uint8_t* converted,
-                        uint8_t* reference, size_t reference_stride) {
-  if (rect.empty()) {
+}  // namespace
+
+Rect ShrinkChangedUyvy(const Rect& rect, const uint8_t* converted,
+                       const uint8_t* reference, size_t reference_stride) {
+  return ShrinkChangedUyvyStrided(rect, rect, converted, reference,
+                                 reference_stride);
+}
+
+size_t PlanChangedUyvy(const Rect& region, const uint8_t* converted,
+                       const uint8_t* reference, size_t reference_stride,
+                       const TransferCostModel& cost, Rect* out,
+                       size_t capacity) {
+  if (!capacity || region.empty()) {
+    return 0;
+  }
+
+  const auto align = [&](const Rect& r) {
+    return AlignDamageRect(r, region.x2, region.y2);
+  };
+  const Rect baseline = align(ShrinkChangedUyvy(
+      region, converted, reference, reference_stride));
+
+  if (baseline.empty()) {
+    return 0;
+  }
+  out[0] = baseline;
+  const int baseline_cost = cost.TransferCost(baseline);
+  if (baseline_cost <= 1 || capacity < 2) {
+    return 1;
+  }
+
+  /* Browser navigation often invalidates one enormous rectangle even when
+   * the changes are in separated text, images and navigation controls.
+   * Scan a bounded grid within the bounding box rather than transmitting
+   * every unchanged gap between those changes. Boundaries already obey
+   * the chip's alignment, so refining across a cell edge cannot lose
+   * pixels or create overlapping regions on the wire. */
+  constexpr int kGridSide = 4;
+  RectSet islands;
+  for (int row = 0; row < kGridSide; ++row) {
+    const int y1 = baseline.y1 + ((baseline.height() * row / kGridSide) & ~1);
+    const int y2 =
+        baseline.y1 + ((baseline.height() * (row + 1) / kGridSide) & ~1);
+    for (int col = 0; col < kGridSide; ++col) {
+      const int x1 = baseline.x1 + ((baseline.width() * col / kGridSide) & ~3);
+      const int x2 =
+          baseline.x1 + ((baseline.width() * (col + 1) / kGridSide) & ~3);
+      const Rect cell = {x1, y1, x2, y2};
+      if (cell.empty()) {
+        continue;
+      }
+      islands.Add(align(ShrinkChangedUyvyStrided(
+                      cell, region, converted, reference, reference_stride)),
+                  cost);
+    }
+  }
+
+  Rect candidate[kMaxTransfersPerFrame];
+  if (capacity > kMaxTransfersPerFrame) {
+    capacity = kMaxTransfersPerFrame;
+  }
+  const size_t count = PlanTransfers(islands, candidate, capacity, cost);
+  /* A dense page change is physically limited by USB bandwidth. Do not
+   * split it into more transfers unless there is an actual wire saving.
+   * Also keep the old path if an unusual input produces an empty plan. */
+  if (count && cost.TransferCost(candidate, count) < baseline_cost) {
+    memcpy(out, candidate, count * sizeof(Rect));
+    return count;
+  }
+  return 1;
+}
+
+void StoreUyvySubReference(const Rect& region, const Rect& sub,
+                           const uint8_t* converted, uint8_t* reference,
+                           size_t reference_stride) {
+  if (sub.empty()) {
     return;
   }
-  const size_t row_bytes = static_cast<size_t>(rect.width()) * 2;
-  for (int y = rect.y1; y < rect.y2; ++y) {
+  const size_t source_stride = static_cast<size_t>(region.width()) * 2;
+  const size_t source_offset = static_cast<size_t>(sub.x1 - region.x1) * 2;
+  const size_t row_bytes = static_cast<size_t>(sub.width()) * 2;
+  for (int y = sub.y1; y < sub.y2; ++y) {
     memcpy(reference + static_cast<size_t>(y) * reference_stride +
-               static_cast<size_t>(rect.x1) * 2,
-           converted + static_cast<size_t>(y - rect.y1) * row_bytes,
+               static_cast<size_t>(sub.x1) * 2,
+           converted + static_cast<size_t>(y - region.y1) * source_stride +
+               source_offset,
            row_bytes);
   }
+}
+
+void StoreUyvyReference(const Rect& rect, const uint8_t* converted,
+                        uint8_t* reference, size_t reference_stride) {
+  StoreUyvySubReference(rect, rect, converted, reference, reference_stride);
 }
 
 }  // namespace usbdisplay

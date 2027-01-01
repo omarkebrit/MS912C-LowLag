@@ -159,6 +159,21 @@ size_t PlanTransfers(const RectSet& in, Rect* out, size_t capacity,
 Rect ShrinkChangedUyvy(const Rect& rect, const uint8_t* converted,
                        const uint8_t* reference, size_t reference_stride);
 
+/* Refine a large dirty claim into separated actual changed regions. The
+ * input region is chip-aligned; output is chip-aligned, covers every changed
+ * pixel, and never costs more than the aligned bounding region. On a
+ * one-period link or densely changed image, retain one transfer. */
+size_t PlanChangedUyvy(const Rect& region, const uint8_t* converted,
+                       const uint8_t* reference, size_t reference_stride,
+                       const TransferCostModel& cost, Rect* out,
+                       size_t capacity);
+
+/* Update only the subset successfully queued in both picture copies.
+ * The converted pixels have the stride and origin of the larger region. */
+void StoreUyvySubReference(const Rect& region, const Rect& sub,
+                           const uint8_t* converted, uint8_t* reference,
+                           size_t reference_stride);
+
 /* Copies `rect` of `converted` into the whole-screen `reference` buffer, so
  * the next comparison has something current to work against. */
 void StoreUyvyReference(const Rect& rect, const uint8_t* converted,

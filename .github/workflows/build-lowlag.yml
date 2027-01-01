@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
-name: Build LowLag installer
+name: Build LowLag V2 installer
 on:
   push:
-    branches: [main]
+    branches: [lowlag-v2-page-refresh]
   workflow_dispatch:
 permissions:
   contents: read
@@ -130,7 +130,7 @@ jobs:
         working-directory: usbdisplay
         run: |
           chmod +x scripts/make-catalog.sh scripts/package.sh
-          ./scripts/package.sh "0.0.1-lowlag"
+          ./scripts/package.sh "0.0.2-lowlag"
 
       - name: Check the catalogs and the installer
         # A catalog that parses is not a catalog that works, but one that
@@ -164,7 +164,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: MS912C-LowLag-setup
+          name: MS912C-LowLag-V2-setup
           path: usbdisplay/build/usbdisplay-setup.exe
           if-no-files-found: error
 
