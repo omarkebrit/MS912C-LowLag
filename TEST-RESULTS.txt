@@ -1,0 +1,188 @@
+g++ -std=c++17 -O2 -Wall -Wextra -Werror -c -o build/tests/src/core/macrosilicon.o src/core/macrosilicon.cpp
+g++ -std=c++17 -O2 -Wall -Wextra -Werror -c -o build/tests/tests/test_chip.o tests/test_chip.cpp
+g++ -std=c++17 -O2 -Wall -Wextra -Werror -o build/tests/usbdisplay-tests build/tests/src/core/proto.o build/tests/src/core/macrosilicon.o build/tests/src/driver/sender.o build/tests/src/render/rect.o build/tests/src/render/damage.o build/tests/src/render/convert.o build/tests/src/render/overlay.o build/tests/tests/testing.o build/tests/tests/test_rect.o build/tests/tests/test_damage.o build/tests/tests/test_sender.o build/tests/tests/test_convert.o build/tests/tests/test_chip.o build/tests/tests/test_overlay.o build/tests/tests/test_portable.o  -lpthread
+
+rect
+  ok    empty_rect_has_no_cost
+  ok    transfer_length_is_two_bytes_a_pixel_plus_framing
+  ok    a_tiny_update_still_costs_a_whole_period
+  ok    size_is_free_below_the_threshold
+  ok    cost_jumps_a_whole_period_past_the_threshold
+  ok    a_full_1080p_frame_costs_eight_periods
+  ok    merge_takes_the_bounding_box
+  ok    merging_with_an_empty_rect_changes_nothing
+  ok    intersection_is_exclusive_at_the_edges
+
+alignment
+  ok    odd_left_edge_is_pulled_back_to_a_pixel_pair
+  ok    an_already_aligned_rect_is_left_alone
+  ok    clipped_to_the_screen
+  ok    a_rect_entirely_off_screen_becomes_empty
+
+planner
+  ok    nearby_regions_merge_because_one_transfer_beats_two
+  ok    far_apart_regions_stay_split
+  ok    a_window_drag_does_not_become_a_full_repaint
+  ok    overlapping_regions_always_merge
+  ok    every_input_region_is_covered_by_the_plan
+  ok    never_emits_more_transfers_than_allowed
+  ok    a_full_screen_update_is_a_single_transfer
+  ok    empty_damage_plans_nothing
+
+rectset
+  ok    bounded_regardless_of_how_much_is_added
+  ok    ignores_empty_additions
+
+tracker
+  ok    damage_is_consumed_by_planning
+  ok    configure_marks_the_whole_screen
+  ok    plans_are_aligned_and_clipped
+  ok    a_busy_queue_does_not_convert_or_discard_pending_damage
+  ok    draining_a_partial_batch_preserves_the_unsent_regions
+  ok    a_failed_submission_is_retried_without_a_fresh_frame
+
+refinement
+  ok    an_unchanged_region_shrinks_to_nothing
+  ok    finds_the_changed_island_in_a_whole_screen_claim
+  ok    result_lands_on_a_pixel_pair
+  ok    storing_then_comparing_reports_no_change
+
+costmodel
+  ok    a_flat_model_merges_everything
+  ok    a_proportional_model_keeps_distant_regions_apart
+  ok    the_tracker_uses_the_model_it_was_given
+  ok    clearing_forgets_what_was_owed
+
+tracker
+  ok    sender_requires_a_complete_pair_before_admission
+  ok    sender_zero_wait_does_not_allocate_when_full_or_stopped
+
+conversion
+  ok    simd_and_scalar_agree_exactly_at_every_width
+  ok    two_screens_can_convert_at_the_same_time
+  ok    known_colours_match_the_reference_values
+  ok    luma_stays_in_broadcast_range
+  ok    grey_has_neutral_chroma
+
+brightness
+  ok    the_default_leaves_the_picture_untouched
+  ok    dimming_lowers_luma_and_leaves_chroma_neutral
+  ok    extremes_stay_inside_the_legal_range
+
+framing
+  ok    header_and_footer_are_where_the_adapter_expects
+  ok    pixels_start_at_byte_eight_with_no_padding
+  ok    rows_are_packed_with_no_stride_padding
+  ok    refuses_a_misaligned_rect
+  ok    refuses_a_rect_outside_the_image
+  ok    refuses_a_buffer_that_is_too_small
+
+modes
+  ok    the_table_covers_the_common_desktop_resolutions
+  ok    no_mode_exceeds_the_maximum_frame_size
+
+gamma
+  ok    the_default_table_changes_nothing
+  ok    a_dimming_table_darkens_every_channel
+  ok    a_table_that_only_moves_low_bits_counts_as_neutral
+  ok    applied_before_conversion_not_after
+  ok    region_conversion_honours_the_table
+
+brightness
+  ok    full_brightness_is_exactly_unchanged
+  ok    follows_emitted_light_rather_than_stored_value
+  ok    never_brightens
+  ok    rises_with_the_setting
+
+shader
+  ok    source_coefficients_match_the_processor_path
+
+protocol
+  ok    register_read_is_a_write_then_a_read
+  ok    connector_type_is_decoded
+  ok    an_out_of_range_connector_is_reported_as_unknown
+  ok    edid_is_read_four_bytes_at_a_time
+  ok    a_corrupt_edid_is_reported_rather_than_hidden
+  ok    chip_id_falls_back_to_the_usb2_address
+  ok    an_unknown_chip_id_is_not_an_error
+
+health
+  ok    a_chip_that_reports_showing_is_left_alone
+  ok    a_chip_that_reports_dark_is_detected
+  ok    the_low_bits_of_the_live_register_do_not_mean_dark
+  ok    an_unrecognised_live_reading_is_not_called_dark
+  ok    a_chip_that_will_not_answer_is_given_the_benefit_of_the_doubt
+  ok    a_chip_without_the_register_is_never_called_dark
+  ok    every_part_asks_for_a_keepalive
+  ok    reviving_reprograms_the_mode
+
+cost
+  ok    a_usb2_chip_charges_eight_periods_for_a_full_frame
+  ok    a_usb3_chip_charges_one_period_for_a_full_frame
+  ok    size_is_free_on_a_usb3_chip
+  ok    an_unidentified_chip_is_charged_as_the_slower_family
+
+mute
+  ok    a_usb3_chip_is_unmuted_at_its_own_register
+  ok    a_usb2_chip_is_unmuted_at_its_own_register
+  ok    programming_a_mode_mutes_before_it_reprograms
+  ok    an_already_unmuted_chip_is_not_rewritten_when_the_output_comes_up
+  ok    turning_the_output_off_mutes_it
+  ok    a_connector_we_have_no_register_for_is_not_guessed_at
+
+memory
+  ok    an_eight_megabyte_board_can_do_1080p
+  ok    a_four_megabyte_board_is_not_offered_1080p
+  ok    a_board_that_will_not_say_keeps_every_mode
+
+defaultmode
+  ok    a_usb3_chip_is_offered_the_full_rate_first
+  ok    a_usb2_chip_is_offered_the_sustainable_rate_first
+
+slots
+  ok    a_first_adapter_takes_the_first_connector
+  ok    an_adapter_returns_to_its_own_connector
+  ok    a_new_adapter_does_not_take_an_absent_ones_place
+  ok    a_claimed_connector_is_reused_when_nothing_else_is_left
+  ok    a_connector_in_use_is_never_given_away
+
+modeset
+  ok    programs_the_captured_sequence_in_order
+  ok    powers_on_once_between_the_stop_and_the_programming
+  ok    selects_manual_block_mode
+  ok    announces_uyvy_and_the_right_geometry
+  ok    sends_the_timing_table_index_not_the_resolution
+  ok    leaves_the_output_disabled
+  ok    brackets_the_reprogramming_with_transfer_enable
+
+transfer
+  ok    every_frame_is_followed_by_a_zero_length_packet
+  ok    a_failed_frame_is_also_followed_by_a_zero_length_packet
+  ok    the_output_is_enabled_only_after_the_first_frame_lands
+  ok    the_output_is_not_re_enabled_on_every_frame
+  ok    refuses_to_send_when_there_is_no_data_plane
+  ok    repeated_failures_reprogram_the_adapter
+  ok    an_unplugged_adapter_is_never_reprogrammed
+
+errors
+  ok    a_control_failure_is_reported_with_context
+  ok    resetting_before_a_mode_is_set_fails_cleanly
+
+cursor
+  ok    an_opaque_pointer_replaces_what_is_under_it
+  ok    a_transparent_pointer_changes_nothing
+  ok    nothing_outside_the_pointer_is_touched
+  ok    a_pointer_half_off_the_region_is_clipped_not_wrapped
+  ok    a_pointer_is_drawn_at_the_same_place_in_any_region
+  ok    partial_coverage_lands_between_the_two
+  ok    a_masked_pointer_draws_where_its_mask_is_zero
+  ok    a_masked_pointer_leaves_the_rest_alone
+  ok    premultiplied_colour_is_unscaled_before_blending
+
+portability
+  ok    no_compiler_specific_function_spellings
+  ok    portable_sources_include_no_platform_headers
+  ok    every_portable_source_is_in_the_makefile
+  ok    files_include_what_they_use
+
+129 passed, 0 failed

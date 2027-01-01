@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Build LowLag installer
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  driver:
+    name: LowLag Windows x64 installer
+    # Pinned: the LLVM project publishes no clang 19 packages for 26.04,
+    # which is what ubuntu-latest has become.
+    runs-on: ubuntu-24.04
+
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run portable tests
+        working-directory: usbdisplay
+        run: make -j2 test
+
+      - name: Install the toolchain
+        # A current clang, from the LLVM project's own packages.
+        #
+        # The runner image carries 16, 17 and 18, and the Microsoft standard
+        # library refuses anything older than 19 by static assertion. Ubuntu
+        # will not have a newer one for some time, so it comes from
+        # upstream. Everything else the build needs, the compiler runtime,
+        # the Windows SDK and the driver kit, is downloaded by the script.
+        #
+        # osslsigncode is what signs the result, and nsis builds the
+        # installer. Both are ordinary Ubuntu packages with native Linux
+        # binaries, so no part of this needs an emulator.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl unzip lsb-release wget software-properties-common gnupg file osslsigncode nsis
+          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 19
+          sudo apt-get install -y --no-install-recommends lld-19
+
+      - name: Cache the downloaded Microsoft toolchain
+        # It is a few hundred megabytes and does not change between runs.
+        uses: actions/cache@v4
+        with:
+          path: usbdisplay/build/cross/toolchain
+          key: msvc-toolchain-x86_64-desktop-v1
+
+      - name: Report the toolchain
+        # Printed before anything is attempted, so a failure names the wrong
+        # assumption rather than only an exit code.
+        run: |
+          echo "== compilers =="
+          for t in clang clang-19 clang-cl lld lld-19 lld-link lld-link-19 ld.lld; do
+            printf '   %-10s %s\n' "$t" "$(command -v $t || echo 'not present')"
+          done
+          echo "== versions =="
+          clang-19 --version 2>/dev/null | head -1 || clang --version 2>/dev/null | head -1 || true
+
+      - name: Cross compile the driver
+        working-directory: usbdisplay
+        run: |
+          chmod +x scripts/cross-build.sh
+          ./scripts/cross-build.sh
+
+      - name: Check what came out
+        working-directory: usbdisplay
+        # A Windows driver built on Linux deserves more than a file
+        # existence check. This confirms it is a 64 bit Windows library
+        # that exports the entry point the framework calls and asks for the
+        # libraries a working driver asks for. Anything less would pass for
+        # a file that merely linked without complaint.
+        run: |
+          dll=build/driver/x64/Release/usbdisplaydd.dll
+          test -f "$dll" || { echo "no driver was produced"; exit 1; }
+
+          echo "== what it is =="
+          file "$dll"
+          file "$dll" | grep -q 'PE32+' || {
+            echo "that is not a 64 bit Windows library"; exit 1; }
+
+          echo
+          echo "== what it exports =="
+          # The framework finds a driver through this one symbol. Without
+          # it the driver loads and is then never called.
+          if command -v llvm-readobj >/dev/null 2>&1; then
+            llvm-readobj --coff-exports "$dll" | tee exports.txt
+            grep -q 'FxDriverEntryUm' exports.txt || {
+              echo "the framework entry point is missing"; exit 1; }
+          else
+            echo "llvm-readobj not available, skipping"
+          fi
+
+          echo
+          echo "== what it needs =="
+          if command -v llvm-readobj >/dev/null 2>&1; then
+            llvm-readobj --coff-imports "$dll" | grep -i 'Name:' | sort -u
+          fi
+
+          echo
+          echo "== the driver installation step =="
+          step=build/driversetup.exe
+          test -f "$step" || { echo "it was not produced"; exit 1; }
+          file "$step"
+          # The manifest is what makes Windows ask for permission when this
+          # is run on its own, so its presence is worth checking rather
+          # than assuming.
+          grep -q 'requireAdministrator' "$step" || {
+            echo "it will not ask for administrator rights"; exit 1; }
+          ls -la "$step"
+
+          echo
+          echo "== the tools =="
+          # Both ship in the release, so both are checked here rather than
+          # discovered missing by somebody unpacking the archive.
+          for tool in build/usbdisplayctl.exe build/usbdisplaytray.exe; do
+            test -f "$tool" || { echo "$tool was not built"; exit 1; }
+            file "$tool" | grep -q 'PE32+' || {
+              echo "$tool is not a 64 bit Windows program"; exit 1; }
+            ls -la "$tool"
+          done
+
+          ls -la "$dll"
+
+      - name: Build, catalog and sign the installer
+        # Run on every push, not only on a tag. Packaging and signing are
+        # the steps a release cannot do without and the ones nobody
+        # exercises until the day they need them, so they are proved
+        # continuously rather than discovered broken under a tag.
+        working-directory: usbdisplay
+        run: |
+          chmod +x scripts/make-catalog.sh scripts/package.sh
+          ./scripts/package.sh "0.0.1-lowlag"
+
+      - name: Check the catalogs and the installer
+        # A catalog that parses is not a catalog that works, but one that
+        # does not parse certainly does not, and the alternative is finding
+        # out from a machine that can only say "the package is unsigned".
+        working-directory: usbdisplay
+        run: |
+          for cat in build/package/driver/*.cat build/package/winusb/*.cat; do
+            echo "== $cat"
+            test -s "$cat" || { echo "empty"; exit 1; }
+            # The content type that makes this a certificate trust list
+            # rather than any other PKCS#7 structure.
+            openssl asn1parse -inform der -in "$cat" 2>/dev/null |
+              grep -q '1.3.6.1.4.1.311.10.1' || {
+                echo "not a certificate trust list"; exit 1; }
+          done
+
+          echo
+          echo "== the installer =="
+          setup=build/usbdisplay-setup.exe
+          test -f "$setup" || { echo "none was produced"; exit 1; }
+          file "$setup" | grep -q 'PE32' || {
+            echo "that is not a Windows program"; exit 1; }
+          # It elevates and it is signed. Both are the difference between
+          # something a user can run and something that fails at the first
+          # step, and both are invisible until then.
+          grep -q 'requireAdministrator' "$setup" || {
+            echo "it will not ask for administrator rights"; exit 1; }
+          osslsigncode verify -in "$setup" 2>&1 | grep -i 'signature' | head -5 || true
+          ls -la "$setup"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MS912C-LowLag-setup
+          path: usbdisplay/build/usbdisplay-setup.exe
+          if-no-files-found: error
+

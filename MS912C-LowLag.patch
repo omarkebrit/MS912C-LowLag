@@ -1,0 +1,523 @@
+diff --git a/usbdisplay/Makefile b/usbdisplay/Makefile
+index 532eb92..5051c85 100644
+--- a/usbdisplay/Makefile
++++ b/usbdisplay/Makefile
+@@ -41,6 +41,7 @@ TARGET  := $(BUILD)/usbdisplay-tests
+ SOURCES := \
+ 	$(ROOT)src/core/proto.cpp \
+ 	$(ROOT)src/core/macrosilicon.cpp \
++	$(ROOT)src/driver/sender.cpp \
+ 	$(ROOT)src/render/rect.cpp \
+ 	$(ROOT)src/render/damage.cpp \
+ 	$(ROOT)src/render/convert.cpp \
+@@ -48,6 +49,7 @@ SOURCES := \
+ 	$(ROOT)tests/testing.cpp \
+ 	$(ROOT)tests/test_rect.cpp \
+ 	$(ROOT)tests/test_damage.cpp \
++	$(ROOT)tests/test_sender.cpp \
+ 	$(ROOT)tests/test_convert.cpp \
+ 	$(ROOT)tests/test_chip.cpp \
+ 	$(ROOT)tests/test_overlay.cpp \
+diff --git a/usbdisplay/scripts/test.bat b/usbdisplay/scripts/test.bat
+index acd6278..10a4867 100644
+--- a/usbdisplay/scripts/test.bat
++++ b/usbdisplay/scripts/test.bat
+@@ -33,6 +33,7 @@ cl /nologo /std:c++17 /EHsc /W4 /WX /O2 /MT /DUNICODE /D_UNICODE ^
+   "%ROOT%\src\core\usb.cpp" ^
+   "%ROOT%\src\core\open_device.cpp" ^
+   "%ROOT%\src\core\macrosilicon.cpp" ^
++  "%ROOT%\src\driver\sender.cpp" ^
+   "%ROOT%\src\render\rect.cpp" ^
+   "%ROOT%\src\render\damage.cpp" ^
+   "%ROOT%\src\render\convert.cpp" ^
+@@ -40,6 +41,7 @@ cl /nologo /std:c++17 /EHsc /W4 /WX /O2 /MT /DUNICODE /D_UNICODE ^
+   "%ROOT%\tests\testing.cpp" ^
+   "%ROOT%\tests\test_rect.cpp" ^
+   "%ROOT%\tests\test_damage.cpp" ^
++  "%ROOT%\tests\test_sender.cpp" ^
+   "%ROOT%\tests\test_convert.cpp" ^
+   "%ROOT%\tests\test_chip.cpp" ^
+   "%ROOT%\tests\test_overlay.cpp" ^
+diff --git a/usbdisplay/src/driver/pipeline.cpp b/usbdisplay/src/driver/pipeline.cpp
+index 7f6e85a..a63a1f0 100644
+--- a/usbdisplay/src/driver/pipeline.cpp
++++ b/usbdisplay/src/driver/pipeline.cpp
+@@ -214,6 +214,9 @@ bool Pipeline::Start() {
+    * turns "why is this slow" into something answerable from a log file
+    * rather than from a bench. */
+   const Rect whole = {0, 0, mode_.width, mode_.height};
++  responsive_desktop_ = device_->TransferCost(whole) > 1;
++  Log("pipeline: responsive desktop scheduling %s",
++      responsive_desktop_ ? "on" : "off");
+   idle_band_rows_ = ChooseIdleBandRows(device_, mode_.width, mode_.height);
+   Log("pipeline: a full repaint costs %d period(s) on this adapter, "
+       "keepalive band %d rows",
+@@ -345,6 +348,8 @@ bool Pipeline::SendRegion(ID3D11Texture2D* source, const Rect& rect,
+   if (rect.x1 == 0 && rect.y1 == 0 && rect.x2 >= mode_.width &&
+       rect.y2 >= mode_.height) {
+     onscreen_valid_ = true;
++    needs_full_frame_ = false;
++    idle_band_row_ = 0;
+   }
+ 
+   last_send_ms_ = GetTickCount64();
+@@ -375,7 +380,7 @@ bool Pipeline::SubmitConverted(const Rect& region, const Rect& sub) {
+    * complete a frame sooner. */
+   std::vector<uint8_t>* transfers[kMaxTransmissions] = {nullptr, nullptr};
+   for (int i = 0; i < transmissions_; ++i) {
+-    transfers[i] = sender_->Acquire(kBufferWaitMs);
++    transfers[i] = sender_->Acquire(responsive_desktop_ ? 0 : kBufferWaitMs);
+     if (!transfers[i]) {
+       for (int j = 0; j < i; ++j) {
+         sender_->Release(transfers[j]);
+@@ -453,6 +458,38 @@ bool Pipeline::SubmitConverted(const Rect& region, const Rect& sub) {
+   return true;
+ }
+ 
++bool Pipeline::RegionQueueReady() {
++  return !responsive_desktop_ ||
++         sender_->CanAcquire(static_cast<size_t>(transmissions_));
++}
++
++bool Pipeline::PollCursorDamage() {
++  /* Leave the previous cursor state untouched while the complete pair
++   * cannot be queued. The next poll gets the latest position rather than
++   * growing damage around intermediate positions during congestion. */
++  if (!cursor_ || !RegionQueueReady()) {
++    return false;
++  }
++  Rect erase, draw;
++  if (!cursor_->Poll(&erase, &draw)) {
++    return false;
++  }
++  damage_.Add(erase);
++  damage_.Add(draw);
++  return true;
++}
++
++void Pipeline::FlushPendingDamage(ID3D11Texture2D* source) {
++  if (!source) {
++    return;
++  }
++  damage_.DrainWhile(
++      [this] { return RegionQueueReady(); },
++      [this, source](const Rect& region) {
++        return SendRegion(source, region, false);
++      });
++}
++
+ void Pipeline::ProcessFrame(const IDARG_OUT_RELEASEANDACQUIREBUFFER& buffer) {
+   const IDDCX_METADATA& meta = buffer.MetaData;
+ 
+@@ -517,19 +554,7 @@ void Pipeline::ProcessFrame(const IDARG_OUT_RELEASEANDACQUIREBUFFER& buffer) {
+     return;
+   }
+ 
+-  Rect planned[kMaxTransfersPerFrame];
+-  const size_t count = damage_.Plan(planned, kMaxTransfersPerFrame);
+-
+-  for (size_t i = 0; i < count; ++i) {
+-    if (!SendRegion(surface.Get(), planned[i], false)) {
+-      /* Abandoning the rest of the frame keeps the order intact. Whatever
+-       * was not sent is still owed and goes out with the next frame. */
+-      for (size_t j = i; j < count; ++j) {
+-        damage_.Add(planned[j]);
+-      }
+-      break;
+-    }
+-  }
++  FlushPendingDamage(surface.Get());
+ }
+ 
+ /* Records what the adapter says about its own output, and deliberately
+@@ -681,29 +706,22 @@ void Pipeline::RefreshIdle() {
+   }
+   band = device_->AlignRegion(band, mode_.width, mode_.height);
+ 
++  /* Only advance the repair walk or clear its debt after a complete region
++   * has been queued successfully. Otherwise the next attempt must retry it. */
++  if (band.empty() || !SendRegion(last_surface_.Get(), band, true)) {
++    return;
++  }
+   if (whole_screen) {
+-    /* The whole screen has just been drawn, so the record of what is on
+-     * the panel is accurate and the repaint that was owed is paid. Leaving
+-     * that debt behind would send a second full frame the moment anything
+-     * moved. */
+     needs_full_frame_ = false;
+     idle_band_row_ = 0;
+     onscreen_valid_ = true;
+     damage_.Clear();
+   } else {
+     idle_band_row_ += rows;
+-  }
+-  if (idle_band_row_ >= mode_.height) {
+-    idle_band_row_ = 0;
+-    /* One full pass done, so everything on the panel has now been drawn
+-     * with the settings in force and the record can be trusted again. */
+-    onscreen_valid_ = true;
+-  }
+-
+-  if (!band.empty()) {
+-    /* Forced: the point is to put traffic on the wire, so it must send even
+-     * where the pixels have not changed. */
+-    SendRegion(last_surface_.Get(), band, true);
++    if (idle_band_row_ >= mode_.height) {
++      idle_band_row_ = 0;
++      onscreen_valid_ = true;
++    }
+   }
+ 
+   last_send_ms_ = GetTickCount64();
+@@ -827,29 +845,14 @@ void Pipeline::Run() {
+        * Both the area it left and the area it now covers are owed a
+        * repaint: without the first the old pointer stays on the panel and
+        * the screen fills with copies of it. */
+-      if (cursor_) {
+-        Rect erase, draw;
+-        if (cursor_->Poll(&erase, &draw)) {
+-          if (!erase.empty()) {
+-            damage_.Add(erase);
+-          }
+-          if (!draw.empty()) {
+-            damage_.Add(draw);
+-          }
+-          if (last_surface_ && !damage_.Empty()) {
+-            Rect planned[kMaxTransfersPerFrame];
+-            const size_t count =
+-                damage_.Plan(planned, kMaxTransfersPerFrame);
+-            for (size_t i = 0; i < count; ++i) {
+-              if (!SendRegion(last_surface_.Get(), planned[i], false)) {
+-                for (size_t j = i; j < count; ++j) {
+-                  damage_.Add(planned[j]);
+-                }
+-                break;
+-              }
+-            }
+-          }
+-        }
++      const bool cursor_changed = PollCursorDamage();
++      /* A previous incomplete update must not wait for another mouse
++       * movement. Retry pending work from the current retained surface,
++       * even when the compositor is idle and the cursor has stopped. */
++      if (responsive_desktop_ && RegionQueueReady()) {
++        FlushPendingDamage(last_surface_.Get());
++      } else if (!responsive_desktop_ && (cursor_changed || sender_->Idle())) {
++        FlushPendingDamage(last_surface_.Get());
+       }
+ 
+       /* Nothing new to draw.
+@@ -886,7 +889,7 @@ void Pipeline::Run() {
+       const bool due =
+           keepalive != 0 && now - last_send_ms_ >= keepalive;
+       if (last_send_ms_ != 0 && settings_.idle_refresh &&
+-          sender_->Idle() && (repairing || due)) {
++          damage_.Empty() && sender_->Idle() && (repairing || due)) {
+         RefreshIdle();
+       }
+ 
+@@ -905,7 +908,16 @@ void Pipeline::Run() {
+             sender_->failed(), bytes_sent_ / (1024ull * 1024ull));
+       }
+ 
+-      const DWORD wait = WaitForMultipleObjects(wait_count, waits, FALSE, 17);
++      /* A short retry interval during congestion avoids leaving the last
++       * pointer position stale until a fresh cursor event arrives. Idle
++       * desktops keep the normal wait interval. */
++      const DWORD retry_ms =
++          responsive_desktop_ && last_surface_ &&
++                  (!damage_.Empty() || !RegionQueueReady())
++              ? 8
++              : 17;
++      const DWORD wait =
++          WaitForMultipleObjects(wait_count, waits, FALSE, retry_ms);
+       if (wait == WAIT_OBJECT_0 + 1) {
+         break;
+       }
+@@ -924,6 +936,9 @@ void Pipeline::Run() {
+ 
+     CheckGammaRamp();
+     CheckAdapterReprogrammed();
++    if (responsive_desktop_) {
++      PollCursorDamage();
++    }
+     ProcessFrame(buffer);
+     IddCxSwapChainFinishedProcessingFrame(swapchain_);
+ 
+diff --git a/usbdisplay/src/driver/pipeline.h b/usbdisplay/src/driver/pipeline.h
+index bc0dd76..e98158e 100644
+--- a/usbdisplay/src/driver/pipeline.h
++++ b/usbdisplay/src/driver/pipeline.h
+@@ -101,6 +101,9 @@ class Pipeline {
+   bool SubmitConverted(const Rect& region, const Rect& sub);
+ 
+   void ProcessFrame(const IDARG_OUT_RELEASEANDACQUIREBUFFER& buffer);
++  bool PollCursorDamage();
++  void FlushPendingDamage(ID3D11Texture2D* source);
++  bool RegionQueueReady();
+ 
+   /* Puts traffic on the wire when the desktop is still, repainting a band
+    * from the last surface the compositor gave us, which stays valid until
+@@ -198,6 +201,9 @@ class Pipeline {
+   /* Transmissions the device requires per region, cached so the frame path
+    * does not make a virtual call per update. */
+   int transmissions_ = 2;
++  /* Slow links: do not spend compositor time waiting on USB. Keep damage
++   * owed and retry it from the latest surface as soon as a pair fits. */
++  bool responsive_desktop_ = false;
+ };
+ 
+ }  // namespace usbdisplay
+diff --git a/usbdisplay/src/driver/sender.cpp b/usbdisplay/src/driver/sender.cpp
+index 282f807..f145020 100644
+--- a/usbdisplay/src/driver/sender.cpp
++++ b/usbdisplay/src/driver/sender.cpp
+@@ -2,7 +2,7 @@
+ 
+ #include "sender.h"
+ 
+-#include <windows.h>
++#include <chrono>
+ 
+ #include "log.h"
+ 
+@@ -49,6 +49,20 @@ void FrameSender::Stop() {
+   }
+ }
+ 
++bool FrameSender::CanAcquire(size_t count) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  if (!running_ || count == 0) {
++    return false;
++  }
++  size_t free = 0;
++  for (const Slot& slot : slots_) {
++    if (!slot.owned_by_producer && !slot.queued) {
++      ++free;
++    }
++  }
++  return free >= count;
++}
++
+ std::vector<uint8_t>* FrameSender::Acquire(unsigned wait_ms) {
+   std::unique_lock<std::mutex> lock(mutex_);
+   const auto free_slot = [this]() -> Slot* {
+@@ -60,13 +74,16 @@ std::vector<uint8_t>* FrameSender::Acquire(unsigned wait_ms) {
+     return nullptr;
+   };
+ 
++  if (!running_) {
++    return nullptr;
++  }
+   Slot* slot = free_slot();
+-  if (!slot && running_) {
++  if (!slot && wait_ms != 0) {
+     free_cv_.wait_for(lock, std::chrono::milliseconds(wait_ms),
+                       [&] { return !running_ || free_slot() != nullptr; });
+     slot = free_slot();
+   }
+-  if (!slot) {
++  if (!running_ || !slot) {
+     return nullptr;
+   }
+   slot->owned_by_producer = true;
+diff --git a/usbdisplay/src/driver/sender.h b/usbdisplay/src/driver/sender.h
+index ae2ca39..6af637b 100644
+--- a/usbdisplay/src/driver/sender.h
++++ b/usbdisplay/src/driver/sender.h
+@@ -54,6 +54,10 @@ class FrameSender {
+    * `wait_ms` and the caller should abandon this update. */
+   std::vector<uint8_t>* Acquire(unsigned wait_ms);
+ 
++  /* Nonblocking admission control for a complete region. Only the one
++   * pipeline producer can consume these slots; the worker frees them. */
++  bool CanAcquire(size_t count);
++
+   /* Queues a buffer returned by Acquire. Transfers leave in the order they
+    * were submitted. */
+   void Submit(std::vector<uint8_t>* buffer, size_t length);
+diff --git a/usbdisplay/src/render/damage.h b/usbdisplay/src/render/damage.h
+index b60bccc..29859d7 100644
+--- a/usbdisplay/src/render/damage.h
++++ b/usbdisplay/src/render/damage.h
+@@ -93,6 +93,28 @@ class DamageTracker {
+    * region a frame later for no saving. */
+   size_t Plan(Rect* out, size_t capacity);
+ 
++  /* Keep unsent damage instead of waiting for a congested output queue.
++   * The callbacks are supplied by the frame loop: ready() must not block,
++   * and send() must return false if the entire region could not be queued.
++   * This can be called again with the latest desktop even if no new
++   * compositor frame or cursor event has arrived. */
++  template <class Ready, class Send>
++  void DrainWhile(Ready ready, Send send) {
++    if (Empty() || !ready()) {
++      return;
++    }
++    Rect planned[kMaxTransfersPerFrame];
++    const size_t count = Plan(planned, kMaxTransfersPerFrame);
++    for (size_t i = 0; i < count; ++i) {
++      if (!ready() || !send(planned[i])) {
++        for (size_t j = i; j < count; ++j) {
++          Add(planned[j]);
++        }
++        return;
++      }
++    }
++  }
++
+   int width() const { return width_; }
+   int height() const { return height_; }
+ 
+diff --git a/usbdisplay/tests/test_damage.cpp b/usbdisplay/tests/test_damage.cpp
+index f8906d4..60d8dd5 100644
+--- a/usbdisplay/tests/test_damage.cpp
++++ b/usbdisplay/tests/test_damage.cpp
+@@ -199,6 +199,66 @@ TEST(tracker, plans_are_aligned_and_clipped) {
+   CHECK(planned[0].x2 <= 1920 && planned[0].y2 <= 1080);
+ }
+ 
++TEST(tracker, a_busy_queue_does_not_convert_or_discard_pending_damage) {
++  DamageTracker tracker;
++  tracker.Configure(1920, 1080, nullptr);
++  tracker.Clear();
++  tracker.Add(Make(100, 100, 32, 32));
++  int converted = 0;
++  tracker.DrainWhile([] { return false; }, [&](const Rect&) {
++    ++converted;
++    return true;
++  });
++  CHECK_EQ(converted, 0);
++  CHECK(!tracker.Empty());
++
++  /* Retry without any fresh compositor event or cursor motion. */
++  tracker.DrainWhile([] { return true; }, [&](const Rect&) {
++    ++converted;
++    return true;
++  });
++  CHECK_EQ(converted, 1);
++  CHECK(tracker.Empty());
++}
++
++TEST(tracker, draining_a_partial_batch_preserves_the_unsent_regions) {
++  DamageTracker tracker;
++  tracker.Configure(1920, 1080, nullptr);
++  tracker.Clear();
++  tracker.Add(Make(0, 0, 40, 40));
++  tracker.Add(Make(1800, 1000, 40, 40));
++  int queued = 0;
++  Rect first;
++  tracker.DrainWhile([&] { return queued < 1; }, [&](const Rect& r) {
++    first = r;
++    ++queued;
++    return true;
++  });
++  CHECK_EQ(queued, 1);
++  CHECK(!tracker.Empty());
++
++  Rect second;
++  tracker.DrainWhile([] { return true; }, [&](const Rect& r) {
++    second = r;
++    ++queued;
++    return true;
++  });
++  CHECK_EQ(queued, 2);
++  CHECK(!RectsIntersect(first, second));
++  CHECK(tracker.Empty());
++}
++
++TEST(tracker, a_failed_submission_is_retried_without_a_fresh_frame) {
++  DamageTracker tracker;
++  tracker.Configure(1280, 720, nullptr);
++  tracker.Clear();
++  tracker.Add(Make(100, 100, 32, 32));
++  tracker.DrainWhile([] { return true; }, [](const Rect&) { return false; });
++  CHECK(!tracker.Empty());
++  tracker.DrainWhile([] { return true; }, [](const Rect&) { return true; });
++  CHECK(tracker.Empty());
++}
++
+ TEST(refinement, an_unchanged_region_shrinks_to_nothing) {
+   const int width = 640, height = 64;
+   const size_t stride = static_cast<size_t>(width) * 2;
+diff --git a/usbdisplay/tests/test_sender.cpp b/usbdisplay/tests/test_sender.cpp
+new file mode 100644
+index 0000000..757639c
+--- /dev/null
++++ b/usbdisplay/tests/test_sender.cpp
+@@ -0,0 +1,75 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "../src/core/macrosilicon.h"
++#include "../src/driver/log.h"
++#include "../src/driver/sender.h"
++#include "testing.h"
++
++using namespace usbdisplay;
++
++/* The sender itself is portable; the production logger is Windows-only.
++ * These no-op definitions are linked only into the hardware-free tests. */
++namespace usbdisplay {
++void Log(const char*, ...) {}
++int CurrentLogSlot() { return -1; }
++LogSlotScope::LogSlotScope(int slot) : previous_(slot) {}
++LogSlotScope::~LogSlotScope() {}
++}  // namespace usbdisplay
++
++namespace {
++class NoHardware final : public Link {
++ public:
++  std::string Describe() const override { return "sender queue test"; }
++  bool HasPanel() const override { return false; }
++  bool StillPresent() const override { return true; }
++  bool ControlWrite(const uint8_t*) override { return false; }
++  bool ControlRead(uint8_t*) override { return false; }
++  bool BulkWrite(const uint8_t*, size_t) override { return false; }
++};
++
++}  // namespace
++
++TEST(tracker, sender_requires_a_complete_pair_before_admission) {
++  MacroSiliconDevice chip(std::make_unique<NoHardware>());
++  FrameSender sender(&chip);
++  CHECK(!sender.CanAcquire(2));
++  sender.Start();
++  CHECK(sender.CanAcquire(2));
++  std::vector<uint8_t>* a = sender.Acquire(0);
++  std::vector<uint8_t>* b = sender.Acquire(0);
++  std::vector<uint8_t>* c = sender.Acquire(0);
++  CHECK(a != nullptr);
++  CHECK(b != nullptr);
++  CHECK(c != nullptr);
++  CHECK(sender.CanAcquire(1));
++  CHECK(!sender.CanAcquire(2));
++  sender.Release(c);
++  CHECK(sender.CanAcquire(2));
++  sender.Release(b);
++  sender.Release(a);
++  CHECK(sender.Idle());
++  sender.Stop();
++  CHECK(!sender.CanAcquire(2));
++}
++
++TEST(tracker, sender_zero_wait_does_not_allocate_when_full_or_stopped) {
++  MacroSiliconDevice chip(std::make_unique<NoHardware>());
++  FrameSender sender(&chip);
++  CHECK(sender.Acquire(0) == nullptr);
++  sender.Start();
++  std::vector<uint8_t>* buffers[kTransferSlots] = {};
++  for (size_t i = 0; i < kTransferSlots; ++i) {
++    buffers[i] = sender.Acquire(0);
++    CHECK(buffers[i] != nullptr);
++  }
++  CHECK(!sender.CanAcquire(1));
++  CHECK(sender.Acquire(0) == nullptr);
++  for (auto* buffer : buffers) {
++    sender.Release(buffer);
++  }
++  sender.Stop();
++  CHECK(sender.Acquire(0) == nullptr);
++}
